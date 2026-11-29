@@ -8,13 +8,11 @@ const ROOM_TTL_SECONDS = 3600; // Auto-delete inactive rooms after 1 hour
 
 app.use(express.json());
 
-// Log incoming requests to make local & Vercel debugging easy
 app.use((req, res, next) => {
   console.log(`➡️ ${req.method} ${req.url}`);
   next();
 });
 
-// Works with both Upstash Console (.env) and Vercel Marketplace env names
 const redisUrl =
   process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL;
 const redisToken =
@@ -31,7 +29,6 @@ const redis = new Redis({
   token: redisToken,
 });
 
-// Backup questions used automatically if The Trivia API v2 is unreachable
 const FALLBACK_QUESTIONS = [
   {
     id: 1,
@@ -70,8 +67,12 @@ const FALLBACK_QUESTIONS = [
   },
 ];
 
-// Redis room key helpers
+// Atomic Redis key helpers
 const roomKey = (code) => `room:${code.toUpperCase()}`;
+const scoresKey = (code) => `room:${code.toUpperCase()}:scores`;
+const completedKey = (code) => `room:${code.toUpperCase()}:completed`;
+const questionAnsweredKey = (code, qId) =>
+  `room:${code.toUpperCase()}:q:${qId}:answered`;
 
 async function getRoom(code) {
   return await redis.get(roomKey(code));
@@ -81,7 +82,14 @@ async function saveRoom(room) {
   await redis.set(roomKey(room.roomCode), room, { ex: ROOM_TTL_SECONDS });
 }
 
-// Generate a unique 4-character uppercase room code
+async function getPlayersWithScores(room) {
+  const scoresMap = (await redis.hgetall(scoresKey(room.roomCode))) || {};
+  return (room.players || []).map(({ username }) => ({
+    username,
+    score: Number(scoresMap[username.toLowerCase()] ?? 0),
+  }));
+}
+
 async function generateRoomCode() {
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   let code = "";
@@ -97,7 +105,6 @@ async function generateRoomCode() {
   return code;
 }
 
-// Fisher-Yates shuffle
 function shuffleArray(array) {
   const arr = [...array];
   for (let i = arr.length - 1; i > 0; i--) {
@@ -115,15 +122,10 @@ function toPublicQuestions(questions) {
   }));
 }
 
-function toPublicPlayers(players) {
-  return (players || []).map(({ username, score }) => ({ username, score }));
-}
-
-// Fetch live questions from The Trivia API v2 (with 5s timeout + fallback)
 async function fetchLiveQuestions(amount = 10) {
   try {
     const response = await fetch(
-      `https://the-trivia-api.com/v2/questions?limit=${amount}`,
+      `https://the-trivia-api.com/v2/questions?limit=${amount}&difficulties=easy`,
       { signal: AbortSignal.timeout(5000) }
     );
 
@@ -180,18 +182,20 @@ app.post("/rooms", async (req, res) => {
       roomCode,
       hostName: username,
       status: "WAITING",
-      currentQuestionIndex: 0,
-      players: [{ username, score: 0, answeredIds: [] }],
+      players: [{ username }],
       questions: [],
     };
 
     await saveRoom(room);
+    await redis.hset(scoresKey(roomCode), { [username.toLowerCase()]: 0 });
+    await redis.expire(scoresKey(roomCode), ROOM_TTL_SECONDS);
+
     console.log(`🏠 Room ${roomCode} created by ${username}`);
 
     res.status(201).json({
       roomCode,
       hostName: username,
-      players: toPublicPlayers(room.players),
+      players: [{ username, score: 0 }],
     });
   } catch (error) {
     console.error("Create room error:", error);
@@ -225,13 +229,16 @@ app.post("/rooms/:roomCode/join", async (req, res) => {
         .json({ error: "Username already taken in this room" });
     }
 
-    room.players.push({ username, score: 0, answeredIds: [] });
+    room.players.push({ username });
     await saveRoom(room);
+    await redis.hset(scoresKey(roomCode), { [username.toLowerCase()]: 0 });
+    await redis.expire(scoresKey(roomCode), ROOM_TTL_SECONDS);
+
     console.log(`👤 ${username} joined room ${roomCode}`);
 
     res.json({
       roomCode: room.roomCode,
-      players: toPublicPlayers(room.players),
+      players: await getPlayersWithScores(room),
     });
   } catch (error) {
     console.error("Join room error:", error);
@@ -239,7 +246,7 @@ app.post("/rooms/:roomCode/join", async (req, res) => {
   }
 });
 
-// 3. GET ROOM STATUS (supports both /rooms/:roomCode and /rooms/:roomCode/status)
+// 3. GET ROOM STATUS (reads atomic progress from Redis Sets/Hashes)
 const handleGetRoomStatus = async (req, res) => {
   try {
     const roomCode = req.params.roomCode.toUpperCase();
@@ -249,18 +256,26 @@ const handleGetRoomStatus = async (req, res) => {
       return res.status(404).json({ error: "Room not found" });
     }
 
-    const currentIndex = room.currentQuestionIndex ?? 0;
-    const currentQ = room.questions[currentIndex];
+    const completedCount =
+      room.status === "WAITING" ? 0 : await redis.scard(completedKey(roomCode));
+
+    const isFinished =
+      room.status !== "WAITING" &&
+      room.questions.length > 0 &&
+      completedCount >= room.questions.length;
+
+    const status = isFinished ? "FINISHED" : room.status;
+    const currentQ = room.questions[completedCount];
     const answeredCount = currentQ
-      ? room.players.filter((p) => p.answeredIds.includes(currentQ.id)).length
+      ? await redis.scard(questionAnsweredKey(roomCode, currentQ.id))
       : 0;
 
     res.json({
-      status: room.status,
-      currentQuestionIndex: currentIndex,
+      status,
+      currentQuestionIndex: completedCount,
       answeredCount,
       totalPlayers: room.players.length,
-      players: toPublicPlayers(room.players),
+      players: await getPlayersWithScores(room),
       questions: toPublicQuestions(room.questions),
     });
   } catch (error) {
@@ -288,9 +303,9 @@ app.post("/rooms/:roomCode/start", async (req, res) => {
 
     console.log(`🌐 Fetching live questions for room ${roomCode}...`);
     room.questions = await fetchLiveQuestions(10);
-    room.currentQuestionIndex = 0;
     room.status = "PLAYING";
     await saveRoom(room);
+    await redis.del(completedKey(roomCode));
 
     console.log(
       `🎮 Game started in room ${roomCode} (${room.questions.length} questions)`
@@ -305,7 +320,7 @@ app.post("/rooms/:roomCode/start", async (req, res) => {
   }
 });
 
-// 5. SUBMIT ANSWER (only advances question when ALL players have answered)
+// 5. SUBMIT ANSWER (100% atomic — safe even when players tap simultaneously)
 app.post("/rooms/:roomCode/answer", async (req, res) => {
   try {
     const roomCode = req.params.roomCode.toUpperCase();
@@ -328,40 +343,39 @@ app.post("/rooms/:roomCode/answer", async (req, res) => {
       return res.status(404).json({ error: "Question not found" });
     }
 
+    const playerKey = player.username.toLowerCase();
+    const ansKey = questionAnsweredKey(roomCode, questionId);
     const isCorrect = selectedIndex === question.correctIndex;
 
-    if (!player.answeredIds.includes(questionId)) {
-      player.answeredIds.push(questionId);
-      if (isCorrect) {
-        player.score += 10;
-      }
+    // Atomically record this player's answer (returns 1 if first time, 0 if duplicate)
+    const newlyAdded = await redis.sadd(ansKey, playerKey);
+    await redis.expire(ansKey, ROOM_TTL_SECONDS);
 
-      if (room.currentQuestionIndex === undefined) {
-        room.currentQuestionIndex = 0;
-      }
-
-      while (
-        room.currentQuestionIndex < room.questions.length &&
-        room.players.every((p) =>
-          p.answeredIds.includes(room.questions[room.currentQuestionIndex].id)
-        )
-      ) {
-        room.currentQuestionIndex += 1;
-      }
-
-      if (room.currentQuestionIndex >= room.questions.length) {
-        room.status = "FINISHED";
-      }
-
-      await saveRoom(room);
+    let newScore;
+    if (newlyAdded === 1 && isCorrect) {
+      newScore = await redis.hincrby(scoresKey(roomCode), playerKey, 10);
+      await redis.expire(scoresKey(roomCode), ROOM_TTL_SECONDS);
+    } else {
+      newScore = Number((await redis.hget(scoresKey(roomCode), playerKey)) ?? 0);
     }
+
+    // Atomically check if everyone has answered this question
+    const answeredCount = await redis.scard(ansKey);
+    if (answeredCount >= room.players.length) {
+      await redis.sadd(completedKey(roomCode), String(questionId));
+      await redis.expire(completedKey(roomCode), ROOM_TTL_SECONDS);
+    }
+
+    const completedCount = await redis.scard(completedKey(roomCode));
+    const status =
+      completedCount >= room.questions.length ? "FINISHED" : room.status;
 
     res.json({
       isCorrect,
       correctIndex: question.correctIndex,
-      newScore: player.score,
-      currentQuestionIndex: room.currentQuestionIndex ?? 0,
-      status: room.status,
+      newScore,
+      currentQuestionIndex: completedCount,
+      status,
     });
   } catch (error) {
     console.error("Submit answer error:", error);
@@ -379,9 +393,10 @@ app.get("/rooms/:roomCode/leaderboard", async (req, res) => {
       return res.status(404).json({ error: "Room not found" });
     }
 
-    const sortedPlayers = [...room.players]
-      .sort((a, b) => b.score - a.score)
-      .map(({ username, score }) => ({ username, score }));
+    const playersWithScores = await getPlayersWithScores(room);
+    const sortedPlayers = [...playersWithScores].sort(
+      (a, b) => b.score - a.score
+    );
 
     res.json({
       players: sortedPlayers,
@@ -392,13 +407,11 @@ app.get("/rooms/:roomCode/leaderboard", async (req, res) => {
   }
 });
 
-// Fallback Express error handler
 app.use((err, req, res, next) => {
   console.error("Unhandled Express error:", err);
   res.status(500).json({ error: "Internal server error" });
 });
 
-// Run listener locally on your PC; Vercel handles the export automatically
 if (!process.env.VERCEL) {
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`🚀 Trivify server running locally on http://0.0.0.0:${PORT}`);
