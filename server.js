@@ -22,7 +22,7 @@ const redisToken =
 
 if (!redisUrl || !redisToken) {
   console.error(
-    "❌ Missing Redis env vars! Check UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN in your .env file."
+    "❌ Missing Redis env vars! Check UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN."
   );
 }
 
@@ -154,7 +154,7 @@ async function fetchLiveQuestions(amount = 10) {
   }
 }
 
-// 0. HEALTH CHECK (verifies both Express and Upstash Redis)
+// 0. HEALTH CHECK
 app.get("/", async (req, res) => {
   try {
     const pong = await redis.ping();
@@ -180,7 +180,7 @@ app.post("/rooms", async (req, res) => {
       roomCode,
       hostName: username,
       status: "WAITING",
-      // Plain array (not Set) so JSON serialization into Redis preserves answered IDs
+      currentQuestionIndex: 0,
       players: [{ username, score: 0, answeredIds: [] }],
       questions: [],
     };
@@ -249,8 +249,17 @@ const handleGetRoomStatus = async (req, res) => {
       return res.status(404).json({ error: "Room not found" });
     }
 
+    const currentIndex = room.currentQuestionIndex ?? 0;
+    const currentQ = room.questions[currentIndex];
+    const answeredCount = currentQ
+      ? room.players.filter((p) => p.answeredIds.includes(currentQ.id)).length
+      : 0;
+
     res.json({
       status: room.status,
+      currentQuestionIndex: currentIndex,
+      answeredCount,
+      totalPlayers: room.players.length,
       players: toPublicPlayers(room.players),
       questions: toPublicQuestions(room.questions),
     });
@@ -279,6 +288,7 @@ app.post("/rooms/:roomCode/start", async (req, res) => {
 
     console.log(`🌐 Fetching live questions for room ${roomCode}...`);
     room.questions = await fetchLiveQuestions(10);
+    room.currentQuestionIndex = 0;
     room.status = "PLAYING";
     await saveRoom(room);
 
@@ -295,7 +305,7 @@ app.post("/rooms/:roomCode/start", async (req, res) => {
   }
 });
 
-// 5. SUBMIT ANSWER
+// 5. SUBMIT ANSWER (only advances question when ALL players have answered)
 app.post("/rooms/:roomCode/answer", async (req, res) => {
   try {
     const roomCode = req.params.roomCode.toUpperCase();
@@ -325,6 +335,24 @@ app.post("/rooms/:roomCode/answer", async (req, res) => {
       if (isCorrect) {
         player.score += 10;
       }
+
+      if (room.currentQuestionIndex === undefined) {
+        room.currentQuestionIndex = 0;
+      }
+
+      while (
+        room.currentQuestionIndex < room.questions.length &&
+        room.players.every((p) =>
+          p.answeredIds.includes(room.questions[room.currentQuestionIndex].id)
+        )
+      ) {
+        room.currentQuestionIndex += 1;
+      }
+
+      if (room.currentQuestionIndex >= room.questions.length) {
+        room.status = "FINISHED";
+      }
+
       await saveRoom(room);
     }
 
@@ -332,6 +360,8 @@ app.post("/rooms/:roomCode/answer", async (req, res) => {
       isCorrect,
       correctIndex: question.correctIndex,
       newScore: player.score,
+      currentQuestionIndex: room.currentQuestionIndex ?? 0,
+      status: room.status,
     });
   } catch (error) {
     console.error("Submit answer error:", error);
@@ -362,7 +392,7 @@ app.get("/rooms/:roomCode/leaderboard", async (req, res) => {
   }
 });
 
-// Fallback Express error handler so serverless functions never hang in an undefined state
+// Fallback Express error handler
 app.use((err, req, res, next) => {
   console.error("Unhandled Express error:", err);
   res.status(500).json({ error: "Internal server error" });
