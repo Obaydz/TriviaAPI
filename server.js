@@ -73,6 +73,7 @@ const scoresKey = (code) => `room:${code.toUpperCase()}:scores`;
 const completedKey = (code) => `room:${code.toUpperCase()}:completed`;
 const questionAnsweredKey = (code, qId) =>
   `room:${code.toUpperCase()}:q:${qId}:answered`;
+const chatKey = (code) => `room:${code.toUpperCase()}:chat`;
 
 async function getRoom(code) {
   return await redis.get(roomKey(code));
@@ -246,7 +247,7 @@ app.post("/rooms/:roomCode/join", async (req, res) => {
   }
 });
 
-// 3. GET ROOM STATUS (reads atomic progress from Redis Sets/Hashes)
+// 3. GET ROOM STATUS (reads atomic progress + chat messages)
 const handleGetRoomStatus = async (req, res) => {
   try {
     const roomCode = req.params.roomCode.toUpperCase();
@@ -270,6 +271,8 @@ const handleGetRoomStatus = async (req, res) => {
       ? await redis.scard(questionAnsweredKey(roomCode, currentQ.id))
       : 0;
 
+    const messages = (await redis.lrange(chatKey(roomCode), 0, -1)) || [];
+
     res.json({
       status,
       currentQuestionIndex: completedCount,
@@ -277,6 +280,7 @@ const handleGetRoomStatus = async (req, res) => {
       totalPlayers: room.players.length,
       players: await getPlayersWithScores(room),
       questions: toPublicQuestions(room.questions),
+      messages,
     });
   } catch (error) {
     console.error("Room status error:", error);
@@ -320,7 +324,7 @@ app.post("/rooms/:roomCode/start", async (req, res) => {
   }
 });
 
-// 5. SUBMIT ANSWER (100% atomic — safe even when players tap simultaneously)
+// 5. SUBMIT ANSWER (100% atomic)
 app.post("/rooms/:roomCode/answer", async (req, res) => {
   try {
     const roomCode = req.params.roomCode.toUpperCase();
@@ -347,7 +351,6 @@ app.post("/rooms/:roomCode/answer", async (req, res) => {
     const ansKey = questionAnsweredKey(roomCode, questionId);
     const isCorrect = selectedIndex === question.correctIndex;
 
-    // Atomically record this player's answer (returns 1 if first time, 0 if duplicate)
     const newlyAdded = await redis.sadd(ansKey, playerKey);
     await redis.expire(ansKey, ROOM_TTL_SECONDS);
 
@@ -359,7 +362,6 @@ app.post("/rooms/:roomCode/answer", async (req, res) => {
       newScore = Number((await redis.hget(scoresKey(roomCode), playerKey)) ?? 0);
     }
 
-    // Atomically check if everyone has answered this question
     const answeredCount = await redis.scard(ansKey);
     if (answeredCount >= room.players.length) {
       await redis.sadd(completedKey(roomCode), String(questionId));
@@ -380,6 +382,43 @@ app.post("/rooms/:roomCode/answer", async (req, res) => {
   } catch (error) {
     console.error("Submit answer error:", error);
     res.status(500).json({ error: "Failed to submit answer" });
+  }
+});
+
+// 5.5 SEND CHAT MESSAGE (Atomic Redis List)
+app.post("/rooms/:roomCode/chat", async (req, res) => {
+  try {
+    const roomCode = req.params.roomCode.toUpperCase();
+    const username = req.body.username?.trim();
+    const message = req.body.message?.trim();
+
+    if (!username || !message) {
+      return res
+        .status(400)
+        .json({ error: "Username and message are required" });
+    }
+
+    const room = await getRoom(roomCode);
+    if (!room) {
+      return res.status(404).json({ error: "Room not found" });
+    }
+
+    const chatMsg = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      username,
+      message: message.slice(0, 150),
+      timestamp: Date.now(),
+    };
+
+    const key = chatKey(roomCode);
+    await redis.rpush(key, chatMsg);
+    await redis.ltrim(key, -50, -1); // Keep last 50 messages
+    await redis.expire(key, ROOM_TTL_SECONDS);
+
+    res.status(201).json(chatMsg);
+  } catch (error) {
+    console.error("Chat error:", error);
+    res.status(500).json({ error: "Failed to send message" });
   }
 });
 
