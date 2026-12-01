@@ -291,7 +291,7 @@ const handleGetRoomStatus = async (req, res) => {
 app.get("/rooms/:roomCode", handleGetRoomStatus);
 app.get("/rooms/:roomCode/status", handleGetRoomStatus);
 
-// 4. START GAME
+// 4. START GAME (supports rematches in the same room!)
 app.post("/rooms/:roomCode/start", async (req, res) => {
   try {
     const roomCode = req.params.roomCode.toUpperCase();
@@ -305,11 +305,30 @@ app.post("/rooms/:roomCode/start", async (req, res) => {
       return res.status(403).json({ error: "Only the host can start the game" });
     }
 
+    // 1. Clear old question answers from previous round
+    await redis.del(completedKey(roomCode));
+    if (room.questions && room.questions.length > 0) {
+      const oldAnswerKeys = room.questions.map((q) =>
+        questionAnsweredKey(roomCode, q.id)
+      );
+      await redis.del(...oldAnswerKeys);
+    }
+
+    // 2. Reset all players' scores back to 0
+    const resetScores = {};
+    room.players.forEach((p) => {
+      resetScores[p.username.toLowerCase()] = 0;
+    });
+    if (Object.keys(resetScores).length > 0) {
+      await redis.hset(scoresKey(roomCode), resetScores);
+      await redis.expire(scoresKey(roomCode), ROOM_TTL_SECONDS);
+    }
+
+    // 3. Fetch 10 fresh questions & start!
     console.log(`🌐 Fetching live questions for room ${roomCode}...`);
     room.questions = await fetchLiveQuestions(10);
     room.status = "PLAYING";
     await saveRoom(room);
-    await redis.del(completedKey(roomCode));
 
     console.log(
       `🎮 Game started in room ${roomCode} (${room.questions.length} questions)`
